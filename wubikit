@@ -1,0 +1,1485 @@
+#!/usr/bin/env bash
+#
+# wubikit - Wubi 五笔一键配置
+#   默认 Rime（中州韵）"五笔·拼音"；GNOME(IBus) 与其他桌面(Fcitx5) 共用同一套配置。
+#   单文件 Bash，不引入 python/yaml 等新运行时依赖。
+#
+# 设计要点：
+#   * 所有写入都落在 $HOME / XDG 目录下，不碰系统级文件。
+#   * 写入前先备份已有文件为 *.bak-wubikit-<时间戳>；GNOME 输入源备份为
+#     $XDG_STATE_HOME/wubikit/gnome-sources.bak（纯文本 GVariant 字符串）。
+#   * 重复运行：内容已是最新时跳过，不重复备份、不堆积配置。
+#   * WUBIKIT_TEST_ROOT：设置后所有写路径必须位于该目录下（realpath 前缀），否则 exit 1 且不写。
+#   * 测试可用 WUBIKIT_SKIP_INSTALL / WUBIKIT_SKIP_RESTART 跳过装依赖与重启。
+#
+set -euo pipefail
+
+VERSION="1.0.0"
+PROG="wubikit"
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}"
+
+# 两个 Rime home：IBus 用配置目录，Fcitx5 用数据目录
+IBUS_RIME_HOME="$CONFIG_DIR/ibus/rime"
+FCITX5_RIME_HOME="$DATA_DIR/fcitx5/rime"
+
+FCITX5_PROFILE="$CONFIG_DIR/fcitx5/profile"
+PROFILE_FILE="$FCITX5_PROFILE"
+FCITX5_AUTOSTART="$CONFIG_DIR/autostart/org.fcitx.Fcitx5.desktop"
+# v1 旧名（升级时迁移/清理）
+FCITX5_AUTOSTART_LEGACY="$CONFIG_DIR/autostart/fcitx5.desktop"
+FCITX5_ENV="$CONFIG_DIR/environment.d/fcitx5.conf"
+GNOME_BAK="$STATE_DIR/wubikit/gnome-sources.bak"
+STATE_FILE="$STATE_DIR/wubikit/state"
+WBX_OVERRIDE="$DATA_DIR/fcitx5/inputmethod/wbx.conf"
+
+# 仅测试用：允许指向别的系统 wbx.conf（默认发行版标准路径）
+SYSTEM_WBX_CONF="${WUBIKIT_SYSTEM_CONF:-/usr/share/fcitx5/inputmethod/wbx.conf}"
+TEST_ROOT="${WUBIKIT_TEST_ROOT:-}"
+
+AUTOSELECT=0
+NO_ENV=0
+NO_AUTOSTART=0
+XFCE_ONLY=0
+LIVE=0
+GNOME_SOURCE=1
+KEEP_GNOME_SOURCES=0
+AUTOSTART_MODE="none"
+SKIP_INSTALL="${WUBIKIT_SKIP_INSTALL:-0}"
+SKIP_RESTART="${WUBIKIT_SKIP_RESTART:-0}"
+
+ENGINE="rime"
+FRAMEWORK="auto"
+IS_GNOME=0
+FRAMEWORKS=()
+FRAMEWORK_RAW="auto"
+
+# ---------------------------------------------------------------------------
+# 日志与小工具
+# ---------------------------------------------------------------------------
+log()  { printf '[wubikit] %s\n' "$*"; }
+warn() { printf '[wubikit] 警告: %s\n' "$*" >&2; }
+die()  { printf '[wubikit] 错误: %s\n' "$*" >&2; exit 1; }
+
+disp() {
+  local p="$1"
+  case "$p" in
+    "$HOME"/*) printf '%s/%s\n' "~" "${p#"$HOME"/}" ;;
+    *)         printf '%s\n' "$p" ;;
+  esac
+}
+
+canon() { printf '%s' "$1" | tr -d '[:space:]'; }
+
+usage() {
+  cat <<'EOF'
+wubikit 1.0.0 - Wubi 五笔一键配置（Rime / fcitx5）
+
+用法:
+  wubikit install [选项]      安装依赖并写入配置（默认）
+  wubikit uninstall           删除本工具写入的文件，并恢复最近一次备份
+  wubikit status [--live]     显示状态
+  wubikit --help | --version
+
+install 选项:
+  --engine rime|table         rime=Rime"五笔·拼音"（默认）；table=fcitx5 内置五笔（v1 行为）
+  --framework auto|ibus|fcitx5|both
+                             auto：GNOME->ibus+ibus-rime，其他->fcitx5+fcitx5-rime
+                             GNOME 上 rime 始终配 IBus 侧（GNOME 输入源用 ibus-rime），
+                             再按 --framework 配 fcitx5（显式 fcitx5 时含 env/自启动）
+  --no-gnome-source           不修改 GNOME 输入源（默认只保留 ('ibus','rime') 与 ('xkb',...)，移除其他 IBus 输入源）
+  --keep-gnome-sources        保留其他 GNOME 输入源（('ibus','rime') 仍置第一位）；默认移除其他 IBus 输入源
+  --autoselect               保留四码自动上屏（rime: auto_select=true；table: 不写 wbx 覆盖）
+  --no-env                   不写入 ~/.config/environment.d/fcitx5.conf
+  --no-autostart             不写入 ~/.config/autostart/org.fcitx.Fcitx5.desktop
+  --xfce-only                自启动增加 OnlyShowIn=XFCE;（GNOME+both 也写，仅限 XFCE；env 仍按规则）
+  --live                     status 额外查询运行中的 fcitx5
+
+其他:
+  -h, --help     显示帮助
+  -V, --version  显示版本
+
+环境变量（测试/高级用）:
+  WUBIKIT_SKIP_INSTALL=1     跳过依赖安装
+  WUBIKIT_SKIP_RESTART=1     跳过重启与在线核验
+  WUBIKIT_SYSTEM_CONF=...    指定系统 wbx.conf（测试用）
+  WUBIKIT_TEST_ROOT=...      测试隔离：写路径必须在此目录下，否则退出 1 且不写
+
+注意:
+  * 所有文件都写在 $HOME / XDG 下，不修改任何系统级文件。
+  * 写入前会备份已有文件为 *.bak-wubikit-<时间戳>；GNOME 输入源备份为
+    $XDG_STATE_HOME/wubikit/gnome-sources.bak。
+  * Rime 只写 *.custom.yaml，不改发行版自带文件。
+  * 应用需重启（或重新登录）才能完全生效；环境变量需重新登录会话。
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# 测试隔离：WUBIKIT_TEST_ROOT
+# ---------------------------------------------------------------------------
+path_within_root() {
+  local p="$1" rp rr
+  [[ -n "$TEST_ROOT" ]] || return 0
+  rp="$(realpath -m -- "$p" 2>/dev/null)" || return 1
+  rr="$(realpath -m -- "$TEST_ROOT" 2>/dev/null)" || return 1
+  [[ "$rp" == "$rr" || "$rp" == "$rr"/* ]]
+}
+
+guard_write() {
+  local p="$1"
+  if [[ -n "$TEST_ROOT" ]] && ! path_within_root "$p"; then
+    die "WUBIKIT_TEST_ROOT 校验失败：$p 不在 $(disp "$TEST_ROOT") 下，拒绝写入（未写任何文件）"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 桌面 / 发行版 / 包管理器
+# ---------------------------------------------------------------------------
+is_gnome() {
+  local d="${XDG_CURRENT_DESKTOP:-} ${DESKTOP_SESSION:-}"
+  case "${d,,}" in
+    *gnome*) return 0 ;;
+  esac
+  return 1
+}
+
+os_field() {
+  local key="$1"
+  [[ -r /etc/os-release ]] || { printf ''; return 0; }
+  awk -F= -v k="$key" '
+    $1 == k { sub(/^[^=]*=/, ""); gsub(/^"|"$/, ""); print; exit }
+  ' /etc/os-release
+}
+
+detect_package_manager() {
+  local id like
+  id="$(os_field ID)"
+  like="$(os_field ID_LIKE)"
+
+  case "$id" in
+    ubun?u|debian|linuxmint|pop|elementary|zorin|raspbian|kali) printf 'apt'; return 0 ;;
+  esac
+  case "$like" in
+    *debian*) printf 'apt'; return 0 ;;
+  esac
+  case "$id" in
+    fedora) printf 'dnf'; return 0 ;;
+  esac
+  case "$like" in
+    *fedora*|*rhel*) printf 'dnf'; return 0 ;;
+  esac
+  case "$id" in
+    arch|manjaro|endeavouros) printf 'pacman'; return 0 ;;
+  esac
+  case "$like" in
+    *arch*) printf 'pacman'; return 0 ;;
+  esac
+  case "$id" in
+    opensuse*|sles) printf 'zypper'; return 0 ;;
+  esac
+  case "$like" in
+    *suse*) printf 'zypper'; return 0 ;;
+  esac
+  printf 'unknown'
+}
+
+run_privileged() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+    return 0
+  fi
+  if ! command -v sudo >/dev/null 2>&1; then
+    warn "未找到 sudo，无法执行：$*"
+    return 1
+  fi
+  log "需要 sudo 权限，接下来执行：$*"
+  if [[ -t 0 ]]; then
+    sudo "$@" && return 0
+    return 1
+  fi
+  if sudo -n "$@" 2>/dev/null; then
+    return 0
+  fi
+  warn "当前是非交互环境（例如 curl | bash），无法输入 sudo 密码。"
+  warn "请在终端直接运行 wubikit install，或配置免密 sudo 后重试；配置文件仍会写入用户目录。"
+  return 1
+}
+
+# 按引擎/框架汇总需要的包（Ubuntu/Debian 名称），结果放进全局数组 PKGS
+PKGS=()
+required_packages() {
+  local -a pkgs
+  local fw
+  if [[ "$ENGINE" == "table" ]]; then
+    pkgs=("fcitx5" "fcitx5-chinese-addons")
+  else
+    pkgs=("rime-data-wubi" "rime-data-pinyin-simp")
+    for fw in "${FRAMEWORKS[@]}"; do
+      case "$fw" in
+        ibus)   pkgs+=("ibus" "ibus-rime") ;;
+        fcitx5) pkgs+=("fcitx5" "fcitx5-rime"
+                       "fcitx5-frontend-gtk3" "fcitx5-frontend-gtk4"
+                       "fcitx5-frontend-qt5" "fcitx5-frontend-qt6") ;;
+      esac
+    done
+  fi
+  PKGS=("${pkgs[@]}")
+}
+
+install_dependencies() {
+  local pm
+  pm="$(detect_package_manager)"
+  required_packages
+
+  log "需要的包（Ubuntu/Debian 名称）：${PKGS[*]}"
+
+  case "$pm" in
+    apt)
+      log "检测到 Debian/Ubuntu 系列（apt）"
+      run_privileged apt-get update || warn "apt-get update 失败，继续尝试安装"
+      run_privileged apt-get install -y "${PKGS[@]}" || return 1
+      ;;
+    dnf)
+      log "检测到 Fedora/RHEL 系列（dnf）"
+      run_privileged dnf install -y "${PKGS[@]}" || return 1
+      ;;
+    pacman)
+      log "检测到 Arch 系列（pacman）"
+      run_privileged pacman -Sy --needed --noconfirm "${PKGS[@]}" || return 1
+      ;;
+    zypper)
+      log "检测到 openSUSE 系列（zypper）"
+      run_privileged zypper --non-interactive install "${PKGS[@]}" || return 1
+      ;;
+    *)
+      warn "未识别的发行版（ID=$(os_field ID)），跳过依赖安装。"
+      warn "请手动安装以下包：${PKGS[*]}"
+      return 0
+      ;;
+  esac
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 备份与写入
+# ---------------------------------------------------------------------------
+backup_file() {
+  local target="$1" ts bak n=1
+  [[ -e "$target" ]] || return 0
+  ts="$(date +%Y%m%d-%H%M%S)"
+  bak="${target}.bak-wubikit-${ts}"
+  while [[ -e "$bak" ]]; do
+    bak="${target}.bak-wubikit-${ts}-${n}"
+    n=$((n + 1))
+  done
+  cp -p -- "$target" "$bak" || die "备份失败：$(disp "$target")"
+  log "已备份：$(disp "$bak")"
+}
+
+newest_backup() {
+  local target="$1" b
+  local -a backups=()
+  shopt -s nullglob
+  backups=("$target".bak-wubikit-*)
+  shopt -u nullglob
+  (( ${#backups[@]} == 0 )) && return 1
+  printf '%s\n' "${backups[@]}" | sort -r | head -n 1
+}
+
+restore_backup() {
+  local target="$1" bak remaining
+  if bak="$(newest_backup "$target")"; then
+    if cp -p -- "$bak" "$target"; then
+      log "已恢复：$(disp "$target") <= $(disp "$bak")"
+      rm -f -- "$bak"
+      shopt -s nullglob
+      local -a left=("$target".bak-wubikit-*)
+      shopt -u nullglob
+      remaining=${#left[@]}
+      if (( remaining > 0 )); then
+        log "保留 $remaining 个旧备份（$(disp "$target").bak-wubikit-*）"
+      fi
+      return 0
+    fi
+    warn "恢复失败：$(disp "$bak") -> $(disp "$target")"
+    return 1
+  fi
+  return 1
+}
+
+write_text_file() {
+  local target="$1" content="$2" dir tmp
+  guard_write "$target"
+  dir="$(dirname -- "$target")"
+  guard_write "$dir"
+  if [[ -f "$target" ]] && cmp -s <(printf '%s' "$content") "$target"; then
+    return 0
+  fi
+  mkdir -p -- "$dir" || die "无法创建目录：$dir"
+  tmp="$(mktemp "${dir}/.wubikit.XXXXXX")" || die "无法创建临时文件：$dir"
+  if ! printf '%s' "$content" > "$tmp"; then
+    rm -f -- "$tmp"
+    die "写入失败：$(disp "$target")"
+  fi
+  chmod 644 -- "$tmp" 2>/dev/null || true
+  if ! mv -f -- "$tmp" "$target"; then
+    rm -f -- "$tmp"
+    die "写入失败：$(disp "$target")"
+  fi
+}
+
+# 只写一次的备份文件（已存在则不覆盖，保留首次备份）
+write_backup_new() {
+  local target="$1" content="$2" dir tmp
+  [[ -e "$target" ]] && return 0
+  guard_write "$target"
+  dir="$(dirname -- "$target")"
+  guard_write "$dir"
+  mkdir -p -- "$dir" || die "无法创建目录：$dir"
+  tmp="$(mktemp "${dir}/.wubikit.XXXXXX")" || die "无法创建临时文件：$dir"
+  if ! printf '%s' "$content" > "$tmp"; then
+    rm -f -- "$tmp"
+    die "写入失败：$(disp "$target")"
+  fi
+  chmod 644 -- "$tmp" 2>/dev/null || true
+  if ! mv -f -- "$tmp" "$target"; then
+    rm -f -- "$tmp"
+    die "写入失败：$(disp "$target")"
+  fi
+}
+
+write_config() {
+  local target="$1" content="$2"
+  guard_write "$target"
+  if [[ -f "$target" ]] && cmp -s <(printf '%s' "$content") "$target"; then
+    log "已是最新，跳过：$(disp "$target")"
+    return 0
+  fi
+  backup_file "$target"
+  write_text_file "$target" "$content"
+  log "已写入：$(disp "$target")"
+}
+
+# ---------------------------------------------------------------------------
+# Rime 配置（只写 *.custom.yaml）
+# ---------------------------------------------------------------------------
+rime_default_content() {
+  printf 'patch:\n  schema_list:\n    - schema: wubi_pinyin\n  menu/page_size: 5\n'
+}
+
+rime_wubi_content() {
+  if [[ "$AUTOSELECT" == "1" ]]; then
+    printf 'patch:\n  speller/auto_select: true\n'
+  else
+    printf 'patch:\n  speller/auto_select: false\n'
+  fi
+}
+
+write_rime_home() {
+  local home="$1"
+  # 命令替换会剥去内容末尾的换行，补回以保持文件逐字一致
+  write_config "$home/default.custom.yaml" "$(rime_default_content)"$'\n'
+  write_config "$home/wubi_pinyin.custom.yaml" "$(rime_wubi_content)"$'\n'
+}
+
+# ---------------------------------------------------------------------------
+# fcitx5 profile
+# ---------------------------------------------------------------------------
+RIME_PROFILE_CONTENT='[Groups/0]
+Name=Default
+DefaultIM=rime
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=us
+[Groups/0/Items/1]
+Name=rime
+[GroupOrder]
+0=Default
+'
+
+TABLE_PROFILE_CONTENT='[Groups/0]
+# Group Name
+Name=默认
+# Default Input Method
+DefaultIM=wbx
+
+[Groups/0/Items/0]
+# Name
+Name=keyboard-us
+# Layout
+Layout=
+
+[Groups/0/Items/1]
+# Name
+Name=wbx
+# Layout
+Layout=
+
+[Groups/0/Items/2]
+# Name
+Name=pinyin
+# Layout
+Layout=
+
+[GroupOrder]
+0=默认
+'
+
+profile_default_im() {
+  [[ -f "$PROFILE_FILE" ]] || { printf ''; return 0; }
+  awk '
+    /^\[Groups\/0\][[:space:]]*$/ { ing=1; next }
+    /^\[/ { ing=0 }
+    ing && /^DefaultIM=/ {
+      sub(/^DefaultIM=/, "")
+      gsub(/[[:space:]]/, "")
+      print
+      exit
+    }
+  ' "$PROFILE_FILE"
+}
+
+profile_items() {
+  [[ -f "$PROFILE_FILE" ]] || return 0
+  awk '
+    /^\[Groups\/0\/Items\// { initem=1; next }
+    /^\[/ { initem=0 }
+    initem && /^Name=/ { sub(/^Name=/, ""); print }
+  ' "$PROFILE_FILE"
+}
+
+profile_matches() {
+  local want_im="$1" want_items="$2" im items
+  im="$(profile_default_im)"
+  [[ "$im" == "$want_im" ]] || return 1
+  items="$(profile_items | tr '\n' ',')"
+  [[ "$items" == "$want_items" ]] || return 1
+  return 0
+}
+
+step_profile() {
+  if [[ "$ENGINE" == "table" ]]; then
+    if profile_matches "wbx" "keyboard-us,wbx,pinyin,"; then
+      log "输入法列表已是 keyboard-us -> wbx -> pinyin（DefaultIM=wbx），跳过"
+      return 0
+    fi
+    write_config "$PROFILE_FILE" "$TABLE_PROFILE_CONTENT"
+  else
+    if profile_matches "rime" "keyboard-us,rime,"; then
+      log "输入法列表已是 keyboard-us -> rime（DefaultIM=rime），跳过"
+      return 0
+    fi
+    write_config "$PROFILE_FILE" "$RIME_PROFILE_CONTENT"
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# 四码自动上屏覆盖（table 模式：~/.local/share/fcitx5/inputmethod/wbx.conf）
+# ---------------------------------------------------------------------------
+generate_wbx_override() {
+  local out="$1"
+  sed 's/^AutoSelect=True$/AutoSelect=False/' "$SYSTEM_WBX_CONF" > "$out"
+}
+
+wbx_override_matches() {
+  local tmp
+  [[ -f "$SYSTEM_WBX_CONF" && -f "$WBX_OVERRIDE" ]] || return 1
+  tmp="$(mktemp)" || return 1
+  if generate_wbx_override "$tmp" && cmp -s "$tmp" "$WBX_OVERRIDE"; then
+    rm -f -- "$tmp"
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+step_wbx() {
+  local tmp
+
+  if [[ "$AUTOSELECT" == "1" ]]; then
+    if [[ -f "$WBX_OVERRIDE" ]]; then
+      tmp="$(mktemp)"
+      if generate_wbx_override "$tmp" && cmp -s "$tmp" "$WBX_OVERRIDE"; then
+        rm -f -- "$WBX_OVERRIDE"
+        log "已移除此前的 wbx 覆盖：$(disp "$WBX_OVERRIDE")（恢复四码自动上屏）"
+      else
+        warn "存在自定义的 wbx 覆盖，未改动：$(disp "$WBX_OVERRIDE")"
+      fi
+      rm -f -- "$tmp"
+    else
+      log "保留四码自动上屏（不写 wbx 覆盖）"
+    fi
+    return 0
+  fi
+
+  if [[ ! -r "$SYSTEM_WBX_CONF" ]]; then
+    warn "找不到系统配置 $SYSTEM_WBX_CONF（请确认已安装 fcitx5-chinese-addons）"
+    return 1
+  fi
+
+  tmp="$(mktemp)"
+  if ! generate_wbx_override "$tmp"; then
+    rm -f -- "$tmp"
+    warn "生成 wbx 覆盖失败"
+    return 1
+  fi
+  if ! grep -q '^AutoSelect=False$' "$tmp"; then
+    warn "系统配置中未找到 AutoSelect=True，无法生成关闭自动上屏的覆盖"
+    rm -f -- "$tmp"
+    return 1
+  fi
+  if [[ -f "$WBX_OVERRIDE" ]] && cmp -s "$tmp" "$WBX_OVERRIDE"; then
+    log "wbx 覆盖已是最新，跳过：$(disp "$WBX_OVERRIDE")"
+    rm -f -- "$tmp"
+    return 0
+  fi
+  backup_file "$WBX_OVERRIDE"
+  mkdir -p -- "$(dirname -- "$WBX_OVERRIDE")" || die "无法创建目录：$(dirname -- "$WBX_OVERRIDE")"
+  install -m 644 -- "$tmp" "$WBX_OVERRIDE" || { rm -f -- "$tmp"; die "写入失败：$(disp "$WBX_OVERRIDE")"; }
+  rm -f -- "$tmp"
+  log "已写入：$(disp "$WBX_OVERRIDE")（AutoSelect=False）"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 自启动 / 环境变量
+# ---------------------------------------------------------------------------
+AUTOSTART_CONTENT=""
+autostart_content() {
+  if [[ "$XFCE_ONLY" == "1" ]]; then
+    AUTOSTART_CONTENT='[Desktop Entry]
+Type=Application
+Name=fcitx5
+Comment=Start the fcitx5 input method daemon
+Exec=fcitx5 -d
+Terminal=false
+OnlyShowIn=XFCE;
+'
+  else
+    AUTOSTART_CONTENT='[Desktop Entry]
+Type=Application
+Name=fcitx5
+Comment=Start the fcitx5 input method daemon
+Exec=fcitx5 -d
+Terminal=false
+'
+  fi
+}
+
+step_autostart() {
+  autostart_content
+  write_config "$FCITX5_AUTOSTART" "$AUTOSTART_CONTENT"
+  # v1 旧名 -> 新名：内容相同则移除旧文件（避免重复自启动）；被修改则保留并提示
+  if [[ -f "$FCITX5_AUTOSTART_LEGACY" ]]; then
+    if cmp -s <(printf '%s' "$AUTOSTART_CONTENT") "$FCITX5_AUTOSTART_LEGACY"; then
+      rm -f -- "$FCITX5_AUTOSTART_LEGACY"
+      log "已移除旧自启动文件（改名为 org.fcitx.Fcitx5.desktop）：$(disp "$FCITX5_AUTOSTART_LEGACY")"
+    else
+      warn "旧自启动文件内容与本工具生成内容不同，未自动删除：$(disp "$FCITX5_AUTOSTART_LEGACY")（请手动处理）"
+    fi
+  fi
+}
+
+ENV_CONTENT=""
+env_content() {
+  ENV_CONTENT='GTK_IM_MODULE=fcitx
+QT_IM_MODULE=fcitx
+XMODIFIERS=@im=fcitx
+'
+}
+
+step_env() {
+  env_content
+  write_config "$FCITX5_ENV" "$ENV_CONTENT"
+}
+
+# ---------------------------------------------------------------------------
+# GNOME 输入源（gsettings，仅 GNOME）
+# ---------------------------------------------------------------------------
+# 解析 GVariant 序列元组：replace 模式只留 ('ibus','rime') 与 ('xkb',...)（rime 首位），
+# keep 模式保留其余源（rime 首位）。用 awk 做括号/引号感知解析，不依赖 python/yaml。
+gnome_sources_insert() {
+  local mode="${1:-replace}"
+  awk -v mode="$mode" '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    {
+      s = $0
+    }
+    END {
+      n = length(s)
+      i = 1
+      depth = 0
+      instr = 0
+      tuple = ""
+      cnt = 0
+      while (i <= n) {
+        c = substr(s, i, 1)
+        if (instr) {
+          tuple = tuple c
+          if (c == "\\") { tuple = tuple substr(s, i + 1, 1); i += 2; continue }
+          if (c == "\"") instr = 0
+          i++
+          continue
+        }
+        if (c == "\"") { instr = 1; tuple = tuple c; i++; continue }
+        if (c == "(") { depth++; tuple = tuple c; i++; continue }
+        if (c == ")") {
+          depth--
+          tuple = tuple c
+          if (depth == 0) { tuples[cnt] = tuple; cnt++; tuple = "" }
+          i++
+          continue
+        }
+        if (c == "[") { i++; continue }
+        if (c == "]") { i++; continue }
+        if (c == ",") {
+          if (depth > 0) tuple = tuple c
+          i++
+          continue
+        }
+        if (depth == 0 && c ~ /[ \t\r\n]/) { i++; continue }
+        tuple = tuple c
+        i++
+      }
+
+      for (k = 0; k < cnt; k++) {
+        inner = substr(tuples[k], 2, length(tuples[k]) - 2)
+        comma = index(inner, ",")
+        if (comma == 0) continue
+        busq = trim(substr(inner, 1, comma - 1))
+        valq = trim(substr(inner, comma + 1))
+        bus[k] = busq
+        val[k] = valq
+        busraw[k] = substr(busq, 2, length(busq) - 2)
+        valraw[k] = substr(valq, 2, length(valq) - 2)
+      }
+
+      rimidx = -1
+      for (k = 0; k < cnt; k++) {
+        if (busraw[k] == "ibus" && valraw[k] == "rime") { rimidx = k; break }
+      }
+
+      printf "["
+      # 无论 rime 是否已存在，都把 (ibus,rime) 置于第一位（已存在则去重后移到前面）
+      sq = sprintf("%c", 39)
+      printf "(%sibus%s,%srime%s)", sq, sq, sq, sq
+      first = 0
+      for (k = 0; k < cnt; k++) {
+        if (k == rimidx) continue
+        if (busraw[k] == "ibus" && valraw[k] == "rime") continue
+        if (mode == "replace" && busraw[k] != "xkb") continue
+        printf "%s(%s,%s)", (first ? "" : ", "), bus[k], val[k]
+        first = 0
+      }
+      print "]"
+    }
+  '
+}
+
+gnome_sources_get() {
+  gsettings get org.gnome.desktop.input-sources sources 2>/dev/null
+}
+
+gnome_sources_count() {
+  printf '%s' "$1" | grep -o "('" | wc -l | tr -d ' '
+}
+
+step_gnome_sources() {
+  local current new in_cnt out_cnt
+
+  if [[ "$IS_GNOME" != "1" ]]; then
+    log "非 GNOME 桌面：跳过 GNOME 输入源"
+    return 0
+  fi
+  if [[ "$GNOME_SOURCE" != "1" ]]; then
+    log "跳过 GNOME 输入源（--no-gnome-source）"
+    return 0
+  fi
+  if ! command -v gsettings >/dev/null 2>&1; then
+    warn "gsettings 不可用，跳过 GNOME 输入源修改"
+    return 0
+  fi
+
+  current="$(gnome_sources_get)" || { warn "读取 GNOME 输入源失败（gsettings 不可用？）"; return 0; }
+  current="${current%$'\n'}"
+  if [[ -z "${current//[[:space:]]/}" ]]; then
+    warn "GNOME 输入源为空，跳过修改"
+    return 0
+  fi
+
+  local mode="replace"
+  if [[ "$KEEP_GNOME_SOURCES" == "1" ]]; then mode="keep"; fi
+
+  new="$(printf '%s\n' "$current" | gnome_sources_insert "$mode")" || { warn "解析 GNOME 输入源失败"; return 0; }
+
+  in_cnt="$(gnome_sources_count "$current")"
+  out_cnt="$(gnome_sources_count "$new")"
+  if (( in_cnt == 0 )); then
+    warn "GNOME 输入源解析异常（无法解析元组）：$current"
+    return 0
+  fi
+  if (( out_cnt == 0 || out_cnt > in_cnt + 1 )); then
+    warn "GNOME 输入源解析异常（$in_cnt -> $out_cnt 项），未修改"
+    return 0
+  fi
+
+  if [[ "$(canon "$current")" == "$(canon "$new")" ]]; then
+    log "GNOME 输入源已是 ('ibus','rime') 优先，跳过"
+    return 0
+  fi
+
+  if [[ ! -f "$GNOME_BAK" ]]; then
+    write_backup_new "$GNOME_BAK" "$current"
+    log "已备份 GNOME 输入源原值：$(disp "$GNOME_BAK")"
+  else
+    log "已存在 GNOME 输入源备份，保留首次备份"
+  fi
+
+  if ! gsettings set org.gnome.desktop.input-sources sources "$new"; then
+    warn "设置 GNOME 输入源失败"
+    return 1
+  fi
+  if [[ "$mode" == "replace" ]]; then
+    log "已保留 ('ibus','rime') 与 ('xkb',...)，移除其他 IBus 输入源"
+  else
+    log "已保留其他 GNOME 输入源，('ibus','rime') 置于第一位"
+  fi
+  return 0
+}
+
+step_gnome_restore() {
+  local bak
+
+  if [[ ! -f "$GNOME_BAK" ]]; then
+    log "无 GNOME 输入源备份，跳过恢复"
+    return 0
+  fi
+  if ! command -v gsettings >/dev/null 2>&1; then
+    warn "gsettings 不可用，无法恢复 GNOME 输入源，备份保留：$(disp "$GNOME_BAK")"
+    return 1
+  fi
+  if [[ "$IS_GNOME" != "1" ]]; then
+    log "当前非 GNOME 桌面，但存在 GNOME 输入源备份，尝试恢复"
+  fi
+  bak="$(cat -- "$GNOME_BAK")" || return 1
+  if gsettings set org.gnome.desktop.input-sources sources "$bak"; then
+    log "已恢复 GNOME 输入源原值"
+    rm -f -- "$GNOME_BAK"
+    log "已删除 GNOME 输入源备份"
+  else
+    warn "恢复 GNOME 输入源失败，备份保留：$(disp "$GNOME_BAK")"
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 状态文件（记录本次安装的引擎/框架，供 status 显示）
+# ---------------------------------------------------------------------------
+write_state() {
+  local fw gnome_state content
+  # 记录解析后的框架列表（如 ibus,fcitx5），供 status 显示
+  fw="$(printf '%s' "${FRAMEWORKS[*]}" | tr ' ' ',')"
+  if [[ "$IS_GNOME" == "1" && "$GNOME_SOURCE" == "1" ]]; then
+    gnome_state="modified"
+  else
+    gnome_state="skipped"
+  fi
+  content="engine=$ENGINE
+framework=$fw
+gnome_sources=$gnome_state
+autoselect=$AUTOSELECT
+autostart=$AUTOSTART_MODE
+
+"
+  write_text_file "$STATE_FILE" "$content"
+}
+
+read_state() {
+  local key="$1"
+  [[ -f "$STATE_FILE" ]] || return 1
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$STATE_FILE"
+}
+
+infer_framework() {
+  local fw="" im items
+  if [[ "$IS_GNOME" == "1" ]]; then
+    items="$(gnome_sources_get 2>/dev/null || true)"
+    if [[ "$items" == *"('ibus','rime')"* || "$items" == *"('ibus', 'rime')"* ]]; then
+      fw="ibus"
+    fi
+  fi
+  if [[ -f "$FCITX5_RIME_HOME/default.custom.yaml" && -f "$FCITX5_PROFILE" ]]; then
+    im="$(profile_default_im)"
+    if [[ "$im" == "rime" ]]; then
+      if [[ -n "$fw" ]]; then fw="both"; else fw="fcitx5"; fi
+    fi
+  fi
+  if [[ -z "$fw" ]]; then
+    im="$(profile_default_im)"
+    if [[ "$im" == "wbx" ]]; then
+      fw="table(fcitx5)"
+    elif [[ -f "$FCITX5_RIME_HOME/default.custom.yaml" || -f "$IBUS_RIME_HOME/default.custom.yaml" ]]; then
+      fw="ibus/fcitx5"
+    fi
+  fi
+  printf '%s' "$fw"
+}
+
+# ---------------------------------------------------------------------------
+# 重启与在线核验
+# ---------------------------------------------------------------------------
+fcitx5_running() {
+  command -v pgrep >/dev/null 2>&1 || return 0
+  pgrep -x fcitx5 >/dev/null 2>&1
+}
+
+restart_fcitx5() {
+  if ! command -v fcitx5 >/dev/null 2>&1; then
+    warn "fcitx5 未安装或不在 PATH，跳过重启"
+    return 0
+  fi
+  if ! fcitx5_running; then
+    log "fcitx5 当前未运行，跳过重启；配置将在下次启动（含自启动）时生效"
+    return 0
+  fi
+  log "重启 fcitx5（fcitx5 -r -d）..."
+  if ! fcitx5 -r -d; then
+    warn "fcitx5 重启命令失败"
+    return 1
+  fi
+  log "fcitx5 重启完成"
+  return 0
+}
+
+restart_ibus() {
+  if ! command -v ibus >/dev/null 2>&1; then
+    warn "ibus 未安装或不在 PATH，跳过重启"
+    return 0
+  fi
+  log "重启 ibus（ibus restart）..."
+  if ! ibus restart; then
+    warn "ibus restart 失败；请注销重新登录后再试"
+    return 1
+  fi
+  log "ibus 重启完成"
+  return 0
+}
+
+verify_fcitx5() {
+  local want want_items im items
+  if [[ "$ENGINE" == "table" ]]; then
+    want="wbx"
+    want_items="keyboard-us,wbx,pinyin,"
+  else
+    want="rime"
+    want_items="keyboard-us,rime,"
+  fi
+  im="$(profile_default_im)"
+  items="$(profile_items | tr '\n' ',')"
+  if [[ "$im" != "$want" || "$items" != "$want_items" ]]; then
+    warn "在线核验失败：profile 未正确配置 $want（DefaultIM=${im:-空}，项目=${items%,}）"
+    return 1
+  fi
+  log "在线核验通过：profile 含 $want 且 DefaultIM=$want"
+  return 0
+}
+
+verify_ibus() {
+  local current
+
+  if [[ "$IS_GNOME" != "1" ]]; then
+    log "非 GNOME 桌面：跳过 GNOME 输入源核验"
+    return 0
+  fi
+  current="$(gnome_sources_get 2>/dev/null)" || current=""
+  if [[ "$current" == *"('ibus','rime')"* || "$current" == *"('ibus', 'rime')"* ]]; then
+    log "在线核验通过：GNOME 输入源含 ('ibus','rime')"
+    return 0
+  fi
+  warn "在线核验未发现 ('ibus','rime') 输入源：${current:-（读取失败）}"
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Rime build/default.yaml 核验（仅警告，不致命）
+# ---------------------------------------------------------------------------
+check_rime_build() {
+  local home bf schemas
+  local -a homes=()
+  if [[ "$ENGINE" == "table" ]]; then
+    return 0
+  fi
+  if [[ " ${FRAMEWORKS[*]} " == *" ibus "* ]]; then homes+=("$IBUS_RIME_HOME"); fi
+  if [[ " ${FRAMEWORKS[*]} " == *" fcitx5 "* ]]; then homes+=("$FCITX5_RIME_HOME"); fi
+  for home in "${homes[@]}"; do
+    bf="$home/build/default.yaml"
+    if [[ ! -f "$bf" ]]; then
+      log "Rime 尚未构建（$bf 不存在），安装后需重建 Rime 配置"
+      continue
+    fi
+    schemas="$(grep -oE 'schema:[[:space:]]*[^[:space:]]+' "$bf" | sed -E 's/.*schema:[[:space:]]*//' | sort -u | tr '\n' ',' | sed 's/,$//')"
+    if [[ "$schemas" != "wubi_pinyin" ]]; then
+      warn "build/default.yaml 含其他方案：$schemas（期望仅 wubi_pinyin）；请重启/重建 Rime 配置（不视为致命失败）"
+    fi
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+print_rime_home() {
+  local label="$1" dir="$2" df bf w as schemas
+
+  if [[ ! -d "$dir" ]]; then
+    printf '  %s: 未配置（%s 不存在）\n' "$label" "$(disp "$dir")"
+    return 0
+  fi
+  printf '  %s: 已配置（%s）\n' "$label" "$(disp "$dir")"
+
+  df="$dir/default.custom.yaml"
+  if [[ -f "$df" ]]; then
+    schemas="$(grep -oE 'schema:[[:space:]]*[^[:space:]]+' "$df" | sed -E 's/.*schema:[[:space:]]*//' | tr '\n' ',' | sed 's/,$//')"
+    printf '    default.custom.yaml 方案: %s\n' "${schemas:-（未识别）}"
+  else
+    printf '    default.custom.yaml: 未配置\n'
+  fi
+
+  bf="$dir/build/default.yaml"
+  if [[ -f "$bf" ]]; then
+    schemas="$(grep -oE 'schema:[[:space:]]*[^[:space:]]+' "$bf" | sed -E 's/.*schema:[[:space:]]*//' | tr '\n' ',' | sed 's/,$//')"
+    printf '    build/default.yaml 方案: %s\n' "${schemas:-（未识别）}"
+  else
+    printf '    build/default.yaml: 尚未构建\n'
+  fi
+
+  w="$dir/wubi_pinyin.custom.yaml"
+  if [[ -f "$w" ]]; then
+    as="$(grep -E 'auto_select:' "$w" | head -n 1 | sed -E 's/.*auto_select:[[:space:]]*//' | tr -d '[:space:]')"
+    printf '    auto_select: %s\n' "${as:-未知}"
+  else
+    printf '    auto_select: 未设置（%s 不存在）\n' "$(disp "$w")"
+  fi
+}
+
+status_file() {
+  local label="$1" path="$2"
+  if [[ -e "$path" ]]; then
+    printf '  %-22s 已配置: %s\n' "$label" "$(disp "$path")"
+  else
+    printf '  %-22s 未配置: %s\n' "$label" "$(disp "$path")"
+  fi
+}
+
+cmd_status() {
+  local fw engine im
+
+  printf '%s %s - 状态\n' "$PROG" "$VERSION"
+  printf 'HOME: %s\n' "$HOME"
+  printf 'XDG_CONFIG_HOME: %s\n' "$CONFIG_DIR"
+  printf 'XDG_DATA_HOME: %s\n' "$DATA_DIR"
+
+  if engine="$(read_state engine)"; then :; else engine=""; fi
+  if fw="$(read_state framework)"; then :; else fw=""; fi
+  if [[ -z "$engine" ]]; then engine="$ENGINE"; fi
+  if [[ -z "$fw" ]]; then fw="$(infer_framework)"; fi
+
+  printf '引擎: %s\n' "$engine"
+  printf '当前框架: %s\n' "${fw:-未配置}"
+
+  print_rime_home "Rime (IBus, $IBUS_RIME_HOME)" "$IBUS_RIME_HOME"
+  print_rime_home "Rime (Fcitx5, $FCITX5_RIME_HOME)" "$FCITX5_RIME_HOME"
+
+  if [[ "$IS_GNOME" == "1" ]]; then
+    if im="$(gnome_sources_get)"; then
+      printf 'GNOME 输入源: %s\n' "$im"
+    else
+      printf 'GNOME 输入源: 读取失败（gsettings 不可用？）\n'
+    fi
+  else
+    printf 'GNOME 输入源: 不适用（非 GNOME 桌面）\n'
+  fi
+
+  printf '文件:\n'
+  status_file "fcitx5 profile" "$FCITX5_PROFILE"
+  status_file "fcitx5 环境变量" "$FCITX5_ENV"
+  status_file "fcitx5 自启动" "$FCITX5_AUTOSTART"
+  if [[ "$ENGINE" == "table" ]]; then
+    status_file "wbx 覆盖" "$WBX_OVERRIDE"
+  else
+    printf '  %-22s 不适用（rime 引擎）\n' "wbx 覆盖"
+  fi
+  status_file "GNOME 输入源备份" "$GNOME_BAK"
+  status_file "状态文件" "$STATE_FILE"
+
+  if [[ "$LIVE" == "1" ]]; then
+    if fcitx5_running; then
+      printf 'fcitx5: 运行中\n'
+    else
+      printf 'fcitx5: 未运行\n'
+    fi
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 预检（WUBIKIT_TEST_ROOT）
+# ---------------------------------------------------------------------------
+preflight_install() {
+  local p joined
+  local -a paths=()
+  joined=" ${FRAMEWORKS[*]} "
+
+  if [[ "$ENGINE" == "table" ]]; then
+    paths+=("$WBX_OVERRIDE")
+  fi
+  if [[ "$joined" == *" ibus "* ]]; then
+    paths+=("$IBUS_RIME_HOME/default.custom.yaml" "$IBUS_RIME_HOME/wubi_pinyin.custom.yaml")
+  fi
+  if [[ "$joined" == *" fcitx5 "* ]]; then
+    paths+=("$FCITX5_RIME_HOME/default.custom.yaml" "$FCITX5_RIME_HOME/wubi_pinyin.custom.yaml")
+    paths+=("$FCITX5_PROFILE")
+    if [[ "$NO_ENV" == "0" ]]; then paths+=("$FCITX5_ENV"); fi
+    if [[ "$NO_AUTOSTART" == "0" ]]; then paths+=("$FCITX5_AUTOSTART"); fi
+  fi
+  if [[ "$IS_GNOME" == "1" && "$GNOME_SOURCE" == "1" ]]; then
+    paths+=("$GNOME_BAK")
+  fi
+  paths+=("$STATE_FILE")
+
+  for p in "${paths[@]}"; do
+    guard_write "$p"
+  done
+}
+
+preflight_uninstall() {
+  local p
+  local -a paths=(
+    "$FCITX5_PROFILE"
+    "$WBX_OVERRIDE"
+    "$FCITX5_AUTOSTART"
+    "$FCITX5_AUTOSTART_LEGACY"
+    "$FCITX5_ENV"
+    "$IBUS_RIME_HOME/default.custom.yaml"
+    "$IBUS_RIME_HOME/wubi_pinyin.custom.yaml"
+    "$FCITX5_RIME_HOME/default.custom.yaml"
+    "$FCITX5_RIME_HOME/wubi_pinyin.custom.yaml"
+    "$GNOME_BAK"
+    "$STATE_FILE"
+  )
+  for p in "${paths[@]}"; do
+    guard_write "$p"
+  done
+}
+
+# ---------------------------------------------------------------------------
+# install
+# ---------------------------------------------------------------------------
+check_desktop_warning() {
+  if [[ "$IS_GNOME" == "1" ]]; then
+    printf '\n'
+    warn "检测到 GNOME 桌面：GNOME 默认用 IBus，全局改用 fcitx5 可能与之冲突。"
+    if [[ "$FRAMEWORK_RAW" == "fcitx5" ]]; then
+      warn "你显式指定了 --framework fcitx5：将写入 fcitx5 全部配置（含环境变量/自启动），并警告。"
+    elif [[ "$FRAMEWORK_RAW" == "both" ]]; then
+      if [[ "$XFCE_ONLY" == "1" ]]; then
+        warn "你显式指定了 --framework both --xfce-only：GNOME 上只写两个 Rime 目录与 fcitx5 profile，并写仅限 XFCE 的自启动；跳过环境变量。"
+      else
+        warn "你显式指定了 --framework both：GNOME 上只写两个 Rime 目录与 fcitx5 profile，跳过环境变量/自启动。"
+      fi
+    fi
+    printf '\n'
+  fi
+}
+
+print_summary() {
+  local failed="$1"
+  printf '\n----------------------------------------\n'
+  if [[ "$failed" == "0" ]]; then
+    log "配置完成（引擎=$ENGINE，框架=${FRAMEWORKS[*]}）。"
+  else
+    log "配置完成，但有步骤失败（见上方警告）。"
+  fi
+  log "后续："
+  log "  1. 已打开的应用通常需要重启才能连上输入法；环境变量需重新登录会话。"
+  log "  2. 切换输入法：Ctrl+Space（fcitx5 默认）/ Super+Space（IBus 默认）。"
+  log "  3. 查看状态：wubikit status"
+  log "  4. 卸载：wubikit uninstall（恢复最近一次备份）"
+  printf '%s\n' '----------------------------------------'
+}
+
+cmd_install() {
+  local failed=0 fw
+  local write_env=1 write_autostart=1
+
+  # GNOME 不能全局使用 fcitx5：--framework both 只写两个 Rime 目录与 fcitx5 profile；
+  # 但 --xfce-only 仍要写仅限 XFCE 的自启动（env 仍跳过）。
+  if [[ "$IS_GNOME" == "1" && "$FRAMEWORK_RAW" == "both" ]]; then
+    write_env=0
+    if [[ "$XFCE_ONLY" == "1" ]]; then
+      write_autostart=1
+    else
+      write_autostart=0
+    fi
+  fi
+
+  printf '==============================================\n'
+  printf ' WubiKit %s - Wubi 一键配置（engine=%s, framework=%s）\n' "$VERSION" "$ENGINE" "$FRAMEWORK_RAW"
+  printf '==============================================\n'
+  printf 'HOME: %s\n' "$HOME"
+  printf 'XDG_CONFIG_HOME: %s\n' "$CONFIG_DIR"
+  printf 'XDG_DATA_HOME: %s\n\n' "$DATA_DIR"
+
+  check_desktop_warning
+
+  if [[ "$SKIP_INSTALL" == "1" ]]; then
+    log "测试模式：跳过依赖安装（WUBIKIT_SKIP_INSTALL=1）"
+  elif install_dependencies; then
+    :
+  else
+    warn "依赖安装未完成，继续写入配置（请确认相关包已安装）"
+  fi
+
+  if [[ "$ENGINE" == "table" || " ${FRAMEWORKS[*]} " == *" fcitx5 "* ]]; then
+    step_profile || failed=1
+  else
+    log "仅 IBus 框架：不写 fcitx5 profile"
+  fi
+
+  if [[ "$ENGINE" == "table" ]]; then
+    step_wbx || failed=1
+  fi
+
+  for fw in "${FRAMEWORKS[@]}"; do
+    case "$fw" in
+      ibus)
+        if [[ "$ENGINE" == "rime" ]]; then write_rime_home "$IBUS_RIME_HOME" || failed=1; fi
+        ;;
+      fcitx5)
+        if [[ "$ENGINE" == "rime" ]]; then write_rime_home "$FCITX5_RIME_HOME" || failed=1; fi
+        if [[ "$write_autostart" == "1" ]]; then
+          if [[ "$NO_AUTOSTART" == "0" ]]; then
+            if step_autostart; then
+              if [[ "$XFCE_ONLY" == "1" ]]; then AUTOSTART_MODE="xfce-only"; else AUTOSTART_MODE="plain"; fi
+            else
+              AUTOSTART_MODE="none"
+            fi
+          else
+            log "跳过自启动（--no-autostart）"
+            AUTOSTART_MODE="none"
+          fi
+        else
+          log "GNOME 不能全局使用 fcitx5：跳过 fcitx5 自启动（--framework both）"
+          AUTOSTART_MODE="none"
+        fi
+        if [[ "$write_env" == "1" ]]; then
+          if [[ "$NO_ENV" == "0" ]]; then step_env || failed=1; else log "跳过环境变量（--no-env）"; fi
+        else
+          log "GNOME 不能全局使用 fcitx5：仍不写环境变量（--framework both）"
+        fi
+        ;;
+    esac
+  done
+
+  if [[ "$IS_GNOME" == "1" && "$GNOME_SOURCE" == "1" ]]; then
+    step_gnome_sources || failed=1
+  fi
+
+  check_rime_build || true
+
+  # 重启与在线核验
+  if [[ "$SKIP_RESTART" == "1" ]]; then
+    log "测试模式：跳过重启与在线核验（WUBIKIT_SKIP_RESTART=1）"
+  else
+    for fw in "${FRAMEWORKS[@]}"; do
+      case "$fw" in
+        fcitx5) restart_fcitx5 || failed=1; verify_fcitx5 || failed=1 ;;
+        ibus)   restart_ibus   || failed=1; verify_ibus   || failed=1 ;;
+      esac
+    done
+  fi
+
+  write_state || failed=1
+
+  print_summary "$failed"
+  return "$failed"
+}
+
+# ---------------------------------------------------------------------------
+# uninstall
+# ---------------------------------------------------------------------------
+generated_matches() {
+  local target="$1" tmp
+  tmp="$(mktemp)" || return 1
+  case "$target" in
+    "$PROFILE_FILE")
+      # 无论当前 --engine 是什么，profile 只要等于 rime 或 table 生成内容即视为可删
+      printf '%s' "$RIME_PROFILE_CONTENT" > "$tmp"
+      if ! cmp -s "$tmp" "$target"; then
+        printf '%s' "$TABLE_PROFILE_CONTENT" > "$tmp"
+        if cmp -s "$tmp" "$target"; then
+          rm -f -- "$tmp"
+          return 0
+        fi
+        rm -f -- "$tmp"
+        return 1
+      fi
+      ;;
+    "$WBX_OVERRIDE")
+      generate_wbx_override "$tmp" 2>/dev/null || { rm -f -- "$tmp"; return 1; }
+      ;;
+    "$FCITX5_AUTOSTART")
+      autostart_content
+      printf '%s' "$AUTOSTART_CONTENT" > "$tmp"
+      ;;
+    "$FCITX5_AUTOSTART_LEGACY")
+      autostart_content
+      printf '%s' "$AUTOSTART_CONTENT" > "$tmp"
+      ;;
+    "$FCITX5_ENV")
+      env_content
+      printf '%s' "$ENV_CONTENT" > "$tmp"
+      ;;
+    "$IBUS_RIME_HOME/default.custom.yaml"|"$FCITX5_RIME_HOME/default.custom.yaml")
+      rime_default_content > "$tmp"
+      ;;
+    "$IBUS_RIME_HOME/wubi_pinyin.custom.yaml"|"$FCITX5_RIME_HOME/wubi_pinyin.custom.yaml")
+      rime_wubi_content > "$tmp"
+      ;;
+    *)
+      rm -f -- "$tmp"
+      return 1
+      ;;
+  esac
+  if cmp -s "$tmp" "$target"; then
+    rm -f -- "$tmp"
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+# v1 旧自启动文件：内容相同则移除（已由新名覆盖），被修改则保留并提示
+cleanup_legacy_autostart() {
+  local old="$FCITX5_AUTOSTART_LEGACY"
+  [[ -e "$old" ]] || return 0
+  if generated_matches "$old"; then
+    rm -f -- "$old"
+    log "已移除旧自启动文件（与本工具生成内容相同）：$(disp "$old")"
+  else
+    warn "保留旧自启动文件（非本工具生成或已被修改）：$(disp "$old")（如有 *.bak-wubikit-* 可手动恢复）"
+  fi
+}
+
+cmd_uninstall() {
+  local t remaining
+
+  printf '%s %s - 卸载\n' "$PROG" "$VERSION"
+  printf 'HOME: %s\n\n' "$HOME"
+
+  # 读取状态中的 engine/framework/autoselect，避免 --autoselect 误判（保留已修改文件）
+  if [[ -f "$STATE_FILE" ]]; then
+    local _se _sf _sa _sat
+    _se="$(read_state engine || true)"
+    _sf="$(read_state framework || true)"
+    _sa="$(read_state autoselect || true)"
+    _sat="$(read_state autostart || true)"
+    [[ -n "$_se" ]] && ENGINE="$_se"
+    if [[ -n "$_sf" ]]; then
+      IFS=, read -r -a FRAMEWORKS <<< "$_sf"
+    fi
+    [[ "$_sa" == "1" ]] && AUTOSELECT=1
+    [[ "$_sat" == "xfce-only" ]] && XFCE_ONLY=1
+  fi
+
+  for t in "$FCITX5_PROFILE" "$WBX_OVERRIDE" "$FCITX5_AUTOSTART" "$FCITX5_ENV" \
+           "$IBUS_RIME_HOME/default.custom.yaml" "$IBUS_RIME_HOME/wubi_pinyin.custom.yaml" \
+           "$FCITX5_RIME_HOME/default.custom.yaml" "$FCITX5_RIME_HOME/wubi_pinyin.custom.yaml"; do
+    if [[ -e "$t" ]]; then
+      if restore_backup "$t"; then
+        continue
+      fi
+      if generated_matches "$t"; then
+        rm -f -- "$t"
+        log "已删除 wubikit 生成的：$(disp "$t")"
+        continue
+      fi
+      warn "保留（非 wubikit 生成或已被修改）：$(disp "$t")"
+    else
+      restore_backup "$t" || true
+    fi
+  done
+
+  # 旧名自启动与新名的普通/XFCE 变体分开比对：恢复旧名时用普通内容。
+  XFCE_ONLY=0
+  step_gnome_restore || true
+
+  # v1 旧自启动文件：内容相同则移除（已由新名覆盖），被修改则保留并提示
+  cleanup_legacy_autostart
+
+  if [[ -f "$STATE_FILE" ]]; then
+    rm -f -- "$STATE_FILE"
+    log "已删除状态文件：$(disp "$STATE_FILE")"
+  fi
+
+  remaining=0
+  for t in "$FCITX5_PROFILE" "$WBX_OVERRIDE" "$FCITX5_AUTOSTART" "$FCITX5_AUTOSTART_LEGACY" "$FCITX5_ENV" \
+           "$IBUS_RIME_HOME/default.custom.yaml" "$IBUS_RIME_HOME/wubi_pinyin.custom.yaml" \
+           "$FCITX5_RIME_HOME/default.custom.yaml" "$FCITX5_RIME_HOME/wubi_pinyin.custom.yaml"; do
+    shopt -s nullglob
+    local -a b=("$t".bak-wubikit-*)
+    shopt -u nullglob
+    remaining=$((remaining + ${#b[@]}))
+  done
+  if (( remaining > 0 )); then
+    printf '\n[wubikit] 还有 %s 个旧备份保留（*.bak-wubikit-*）。\n' "$remaining"
+  fi
+
+  printf '\n[wubikit] 卸载完成。\n'
+  log "提示：已打开的应用可能需要重启；环境变量需重新登录会话后才全局生效。"
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# 参数解析
+# ---------------------------------------------------------------------------
+parse_args() {
+  local cmd="${1:-}"
+  if [[ $# -gt 0 ]]; then shift; fi
+
+  case "$cmd" in
+    install)
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --engine)
+            [[ $# -ge 2 ]] || die "--engine 需要参数（rime|table）"
+            ENGINE="$2"; shift ;;
+          --engine=*) ENGINE="${1#--engine=}" ;;
+          --framework)
+            [[ $# -ge 2 ]] || die "--framework 需要参数（auto|ibus|fcitx5|both）"
+            FRAMEWORK="$2"; FRAMEWORK_RAW="$2"; shift ;;
+          --framework=*) FRAMEWORK="${1#--framework=}"; FRAMEWORK_RAW="$FRAMEWORK" ;;
+          --no-gnome-source) GNOME_SOURCE=0 ;;
+          --keep-gnome-sources) KEEP_GNOME_SOURCES=1 ;;
+          --autoselect)     AUTOSELECT=1 ;;
+          --no-env)         NO_ENV=1 ;;
+          --no-autostart)   NO_AUTOSTART=1 ;;
+          --xfce-only)      XFCE_ONLY=1 ;;
+          --live)           LIVE=1 ;;
+          -h|--help)        usage; exit 0 ;;
+          -V|--version)     printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+          *)                die "install 识别不了的参数：$1（使用 --help 查看用法）" ;;
+        esac
+        shift
+      done
+      ;;
+    uninstall)
+      if [[ $# -gt 0 ]]; then
+        case "${1:-}" in
+          -h|--help) usage; exit 0 ;;
+          *)         die "uninstall 识别不了的参数：$1（使用 --help 查看用法）" ;;
+        esac
+      fi
+      ;;
+    status)
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --live)      LIVE=1 ;;
+          -h|--help)   usage; exit 0 ;;
+          -V|--version) printf '%s %s\n' "$PROG" "$VERSION"; exit 0 ;;
+          *)           die "status 识别不了的参数：$1（使用 --help 查看用法）" ;;
+        esac
+        shift
+      done
+      ;;
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    -V|--version)
+      printf '%s %s\n' "$PROG" "$VERSION"
+      exit 0
+      ;;
+    "")
+      usage >&2
+      exit 2
+      ;;
+    *)
+      die "未知命令：$cmd（使用 --help 查看用法）"
+      ;;
+  esac
+}
+
+resolve_frameworks() {
+  local f="$FRAMEWORK"
+
+  case "$ENGINE" in
+    rime|table) ;;
+    *) die "未识别的 --engine：$ENGINE（rime|table）" ;;
+  esac
+
+  if [[ "$ENGINE" == "table" ]]; then
+    # table 即 fcitx5 内置五笔（v1 行为）
+    if [[ "$f" == "ibus" ]]; then
+      warn "table 引擎是 fcitx5 行为，忽略 --framework ibus，改用 fcitx5"
+    elif [[ "$f" == "both" ]]; then
+      warn "table 引擎只用 fcitx5，忽略 ibus 部分"
+    fi
+    FRAMEWORKS=(fcitx5)
+    return 0
+  fi
+
+  case "$f" in
+    auto)
+      if [[ "$IS_GNOME" == "1" ]]; then FRAMEWORKS=(ibus); else FRAMEWORKS=(fcitx5); fi
+      ;;
+    ibus)   FRAMEWORKS=(ibus) ;;
+    fcitx5)
+      # GNOME 上 rime 引擎：IBus 侧（GNOME 输入源用 ibus-rime）始终配置，
+      # 再按 --framework fcitx5 额外配 fcitx5，保证两个入口配置一致。
+      if [[ "$IS_GNOME" == "1" ]]; then FRAMEWORKS=(ibus fcitx5); else FRAMEWORKS=(fcitx5); fi
+      ;;
+    both)   FRAMEWORKS=(ibus fcitx5) ;;
+    *)      die "未识别的 --framework：$f（auto|ibus|fcitx5|both）" ;;
+  esac
+}
+
+main() {
+  parse_args "$@"
+
+  case "${1:-}" in
+    install)
+      IS_GNOME=0
+      if is_gnome; then IS_GNOME=1; fi
+      resolve_frameworks
+
+      # GNOME 上不允许用 table 引擎（table 依赖 fcitx5 全局切换，GNOME 不能全局切 fcitx5）
+      if [[ "$ENGINE" == "table" && "$IS_GNOME" == "1" ]]; then
+        die "GNOME 桌面不支持 --engine table（table 依赖 fcitx5 全局切换，GNOME 不能全局使用 fcitx5）。请使用 --engine rime（GNOME 用 IBus/ibus-rime）。"
+      fi
+
+      preflight_install
+      cmd_install
+      ;;
+    uninstall)
+      IS_GNOME=0
+      if is_gnome; then IS_GNOME=1; fi
+      preflight_uninstall
+      cmd_uninstall
+      ;;
+    status)
+      IS_GNOME=0
+      if is_gnome; then IS_GNOME=1; fi
+      cmd_status
+      ;;
+    *)
+      usage >&2
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
